@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ '*' ]
+
+permissions:
+  contents: read
+  actions: write # required by cache-nix-action's purge
+
+jobs:
+  test:
+    name: "nix build (runs test.py + test.sh)"
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Install Nix
+      uses: DeterminateSystems/nix-installer-action@v22
+
+    - name: Restore and save Nix store
+      uses: nix-community/cache-nix-action@v7
+      with:
+        primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'package.nix') }}
+        restore-prefixes-first-match: nix-${{ runner.os }}-
+        purge: true
+        purge-prefixes: nix-${{ runner.os }}-
+        purge-created: 0
+        purge-primary-key: never
+
+    # package.nix has doCheck = true, so the build runs the full test suite
+    # inside the Nix sandbox.
+    - name: Build and test
+      run: nix build -L
