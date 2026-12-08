@@ -141,6 +141,15 @@ class TestCorruptInput(unittest.TestCase):
     def test_non_numeric_size(self):
         self.assertFails(wpressarc.HEADER.pack(b"x", b"abc", b"0", b".") + wpressarc.EOF_BLOCK)
 
+    def test_negative_or_malformed_size(self):
+        for size in (str(-wpressarc.HEADER.size).encode(), b"-5", b"+5", b"1_0"):
+            raw = wpressarc.HEADER.pack(b"x", size, b"0", b".") + wpressarc.EOF_BLOCK
+            for argv in (["-t", "nomatch"], ["-t"]):
+                with self.subTest(size=size, argv=argv):
+                    code, _, err = run(argv, raw)
+                    self.assertEqual(code, 1)
+                    self.assertIn("invalid header", err)
+
     def test_name_too_long(self):
         code, _, err = run(["-f"], make_tar({"a" * 300: b"x"}))
         self.assertEqual(code, 1)
