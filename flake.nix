@@ -3,14 +3,9 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.flake-parts.url = "github:hercules-ci/flake-parts";
-  inputs.devshell.url = "github:numtide/devshell";
   inputs.flake-compat.url = "https://flakehub.com/f/edolstra/flake-compat/1.tar.gz";
 
-  outputs = inputs @ {
-    nixpkgs,
-    flake-parts,
-    ...
-  }:
+  outputs = inputs @ {flake-parts, ...}:
     flake-parts.lib.mkFlake {inherit inputs;} {
       systems = [
         "i686-linux"
@@ -19,7 +14,6 @@
         "x86_64-darwin"
         "aarch64-darwin"
       ];
-      imports = [inputs.devshell.flakeModule];
       perSystem = {
         pkgs,
         config,
@@ -36,8 +30,8 @@
           };
           default = config.apps.wpressarc;
         };
-        devshells.default = {
-          packages = with pkgs; [python3];
+        devShells.default = pkgs.mkShell {
+          packages = [pkgs.python3];
         };
       };
     };
