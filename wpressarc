@@ -74,6 +74,10 @@ wpress archive format does not store file permission, ownership, and
 other metadata, and it also does not store any metadata for the
 directories (in fact, it does not even store the directory entries).
 
+Symbolic links, hard links and special files cannot be stored in a
+wpress archive, so converting from tar skips them with a warning on
+standard error.
+
 When the FILE arguments are specified, they are interpreted as shell
 patterns to match against the file names in the archive, as shown by
 `tar -t` (e.g. `database.sql` or `uploads/*.jpg`). A leading `./` in a
@@ -231,19 +235,35 @@ def to_tar(
             tar.addfile(tarinfo, fileobj=src)
 
 
+UNSUPPORTED_KINDS = {
+    tarfile.SYMTYPE: "symlink",
+    tarfile.LNKTYPE: "hard link",
+    tarfile.CHRTYPE: "character device",
+    tarfile.BLKTYPE: "block device",
+    tarfile.FIFOTYPE: "FIFO",
+}
+
+
 def from_tar(src: IO[bytes], dst: IO[bytes], patterns: Sequence[str] = ()) -> None:
     """Convert a tar archive to a WordPress archive."""
     # "*" auto-detects compression in both random-access and stream mode.
     with tarfile.open(fileobj=src, mode=("r:*" if src.seekable() else "r|*")) as tar:
         for tarinfo in tar:
-            if tarinfo.type != tarfile.REGTYPE:  # Skip directories, etc.
+            if tarinfo.isdir():  # wpress has no directory entries
                 continue
-            entry = Entry(normalize(tarinfo.name), tarinfo.size, tarinfo.mtime)
+            if not tarinfo.isfile():
+                kind = UNSUPPORTED_KINDS.get(tarinfo.type, "unsupported entry")
+                print(
+                    f"wpressarc: skipping {tarinfo.name}: {kind} cannot be stored in wpress",
+                    file=sys.stderr,
+                )
+                continue
+            entry = Entry(normalize(tarinfo.name), tarinfo.size, int(tarinfo.mtime))
             if not matches(entry.name, patterns):
                 continue
             file = tar.extractfile(tarinfo)
-            if file is not None:
-                write_entry(dst, entry, file)
+            assert file is not None  # always a file object for regular files
+            write_entry(dst, entry, file)
     dst.write(EOF_BLOCK)
 
 
