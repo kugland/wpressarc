@@ -6,7 +6,10 @@
 stdenvNoCC.mkDerivation {
   pname = "wpressarc";
   version = "2025-12-09";
-  src = ./.;
+  src = lib.fileset.toSource {
+    root = ./.;
+    fileset = lib.fileset.unions [./wpressarc ./test.py ./test.sh ./test_assets];
+  };
   buildInputs = [python3];
   # Patch the shebang before checkPhase: /usr/bin/env is not available in
   # the build sandbox.
