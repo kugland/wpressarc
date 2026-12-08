@@ -112,6 +112,43 @@ class TestMain(unittest.TestCase):
         self.assertEqual(names(run(["-t"], out.getvalue())[1]), ["database.sql"])
 
 
+class TestCorruptInput(unittest.TestCase):
+    def assertFails(self, data, *, seekable=True, contains="wpressarc: error:"):
+        code, _, err = run(["-t"], data, seekable=seekable)
+        self.assertEqual(code, 1)
+        self.assertIn(contains, err)
+
+    def setUp(self):
+        self.wp = assets_wpress()
+        self.boundary = wpressarc.HEADER.size + len((ROOT / "test_assets" / "database.sql").read_bytes())
+
+    def test_truncated_at_entry_boundary(self):
+        self.assertFails(self.wp[: self.boundary], contains="truncated")
+
+    def test_truncated_mid_header(self):
+        self.assertFails(self.wp[: self.boundary + 100])
+
+    def test_truncated_mid_content(self):
+        for seekable in (True, False):
+            with self.subTest(seekable=seekable):
+                self.assertFails(self.wp[: wpressarc.HEADER.size + 1], seekable=seekable)
+
+    def test_empty_input(self):
+        self.assertFails(b"", contains="truncated")
+
+    def test_non_utf8_name(self):
+        self.assertFails(wpressarc.HEADER.pack(b"\xff", b"0", b"0", b".") + wpressarc.EOF_BLOCK)
+
+    def test_non_numeric_size(self):
+        self.assertFails(wpressarc.HEADER.pack(b"x", b"abc", b"0", b".") + wpressarc.EOF_BLOCK)
+
+    def test_name_too_long(self):
+        code, _, err = run(["-f"], make_tar({"a" * 300: b"x"}))
+        self.assertEqual(code, 1)
+        self.assertIn("name field too long", err)
+        self.assertIn("a" * 300, err)
+
+
 class TestEntryHeader(unittest.TestCase):
     def test_write_read(self):
         """Test writing and reading a header."""
@@ -137,7 +174,7 @@ class TestEntryHeader(unittest.TestCase):
     def test_write_read_empty(self):
         """Test writing and reading an empty header."""
         buf = io.BytesIO()
-        buf.write(b"\0" * (255 + 14 + 12 + 4096))
+        buf.write(b"\0" * wpressarc.HEADER.size)
         buf.seek(0)
         header2 = EntryHeader.read_header(buf)
         self.assertIsNone(header2)
