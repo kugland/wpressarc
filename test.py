@@ -297,5 +297,38 @@ class TestCompressedInput(unittest.TestCase):
                 self.assertIn("wpressarc: error:", err)
 
 
+def ti(name, type=tarfile.REGTYPE, size=0, linkname="", mtime=0):
+    tarinfo = tarfile.TarInfo(name)
+    tarinfo.type, tarinfo.size, tarinfo.linkname, tarinfo.mtime = type, size, linkname, mtime
+    return tarinfo
+
+
+class TestTarMemberTypes(unittest.TestCase):
+    def test_aregtype_kept(self):
+        tar = build_tar([(ti("old.txt", tarfile.AREGTYPE, 3), b"abc")], fmt=tarfile.USTAR_FORMAT)
+        self.assertEqual(names(run(["-t"], run(["-f"], tar)[1])[1]), ["old.txt"])
+
+    def test_links_and_specials_skipped_with_warning(self):
+        tar = build_tar([
+            (ti("f", size=1), b"x"),
+            (ti("s", tarfile.SYMTYPE, linkname="f"), None),
+            (ti("h", tarfile.LNKTYPE, linkname="f"), None),
+            (ti("p", tarfile.FIFOTYPE), None),
+        ])
+        code, out, err = run(["-f"], tar)
+        self.assertEqual(code, 0)
+        self.assertEqual(names(run(["-t"], out)[1]), ["f"])
+        for line in ("skipping s: symlink", "skipping h: hard link", "skipping p: FIFO"):
+            self.assertIn("wpressarc: " + line + " cannot be stored in wpress", err)
+
+    def test_directories_skipped_silently(self):
+        tar = build_tar([(ti("d/", tarfile.DIRTYPE), None), (ti("d/f", size=1), b"x")])
+        self.assertEqual(run(["-f"], tar)[2], "")
+
+    def test_fractional_mtime(self):
+        out = run(["-f"], build_tar([(ti("f", size=1, mtime=1.75), b"x")]))[1]
+        self.assertEqual(wpressarc.read_entry(io.BytesIO(out)), wpressarc.Entry("f", 1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
