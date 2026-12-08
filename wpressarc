@@ -88,6 +88,7 @@ from __future__ import annotations
 import argparse
 import sys
 import os
+import shutil
 import struct
 import tarfile
 from fnmatch import fnmatch
@@ -120,18 +121,6 @@ class EntryHeader:
         self.size = size
         self.mtime = mtime
 
-    def write_header(self, file: IO[bytes]):
-        """Write the header to the archive."""
-        values = (self.name, self.size, self.mtime, self.path)
-        encoded = [str(value).encode("utf-8") for value in values]
-        for (field, size), data in zip(HEADER_FIELDS, encoded):
-            if len(data) > size:
-                raise FormatError(
-                    f"{field} field too long ({len(data)} bytes, max {size}): "
-                    f"{os.path.join(self.path, self.name)}"
-                )
-        file.write(HEADER.pack(*encoded))
-
     def to_tarinfo(self, args: argparse.Namespace) -> tarfile.TarInfo:
         """Convert the header to a TarInfo object."""
         tarinfo = tarfile.TarInfo()
@@ -152,22 +141,6 @@ class EntryHeader:
         return tarinfo
 
     @staticmethod
-    def read_header(file: IO[bytes]) -> EntryHeader | None:
-        """Read a header from the archive; None at the end-of-archive block."""
-        raw = file.read(HEADER.size)
-        if raw == EOF_BLOCK:
-            return None
-        if len(raw) < HEADER.size:
-            raise FormatError(
-                f"truncated archive: expected a {HEADER.size}-byte header, got {len(raw)} bytes"
-            )
-        try:
-            name, size, mtime, path = (f.rstrip(b"\0").decode("utf-8") for f in HEADER.unpack(raw))
-            return EntryHeader(path, name, int(size), int(mtime))
-        except ValueError as e:  # includes UnicodeDecodeError
-            raise FormatError(f"invalid header: {e}") from e
-
-    @staticmethod
     def from_tarinfo(tarinfo: tarfile.TarInfo) -> EntryHeader | None:
         """Convert a TarInfo object to a header."""
         if tarinfo.type != tarfile.REGTYPE:  # Skip directories, etc.
@@ -180,46 +153,46 @@ class EntryHeader:
         return EntryHeader(path, name, tarinfo.size, tarinfo.mtime)
 
 
-class Archive:
-    """Reader for a WordPress archive."""
+def read_entry(f: IO[bytes]) -> EntryHeader | None:
+    """Read the next entry header; None at the end-of-archive block."""
+    raw = f.read(HEADER.size)
+    if raw == EOF_BLOCK:
+        return None
+    if len(raw) < HEADER.size:
+        raise FormatError(
+            f"truncated archive: expected a {HEADER.size}-byte header, got {len(raw)} bytes"
+        )
+    try:
+        name, size, mtime, path = (v.rstrip(b"\0").decode("utf-8") for v in HEADER.unpack(raw))
+        return EntryHeader(path, name, int(size), int(mtime))
+    except ValueError as e:  # includes UnicodeDecodeError
+        raise FormatError(f"invalid header: {e}") from e
 
-    file: IO[bytes]
 
-    def __init__(self, file: IO[bytes]):
-        """Create a new archive reader."""
-        self.file = file
+def write_entry(f: IO[bytes], entry: EntryHeader, src: IO[bytes]) -> None:
+    """Write an entry header followed by the entry's contents, read from src."""
+    values = (entry.name, entry.size, entry.mtime, entry.path)
+    encoded = [str(value).encode("utf-8") for value in values]
+    for (field, size), data in zip(HEADER_FIELDS, encoded):
+        if len(data) > size:
+            raise FormatError(
+                f"{field} field too long ({len(data)} bytes, max {size}): "
+                f"{os.path.join(entry.path, entry.name)}"
+            )
+    f.write(HEADER.pack(*encoded))
+    shutil.copyfileobj(src, f)
 
-    def next_entry(self) -> EntryHeader | None:
-        """Read the next entry header from the archive."""
-        return EntryHeader.read_header(self.file)
 
-    @staticmethod
-    def _copy(input: IO[bytes], output: IO[bytes] | None, size: int):
-        """Copy the contents of a file to another file."""
-        if output is None and input.seekable():
-            input.seek(size, os.SEEK_CUR)
-        else:
-            while size > 0:
-                chunk = input.read(min(size, 65536))
-                if len(chunk) == 0:
-                    raise EOFError("Unexpected end of file")
-                if output is not None:
-                    output.write(chunk)
-                size -= len(chunk)
-
-    def write(self, entry: EntryHeader, input: IO[bytes]):
-        """Write a file to the archive."""
-        entry.write_header(self.file)
-        self._copy(input, self.file, entry.size)
-
-    def skip(self, entry: EntryHeader):
-        """Skip a file in the archive."""
-        self._copy(self.file, None, entry.size)
-
-    def finalize(self):
-        """Finalize the archive."""
-        self.file.write(EOF_BLOCK)
-        self.file.flush()
+def skip(f: IO[bytes], n: int) -> None:
+    """Skip n bytes of f: seek if possible, otherwise read and discard."""
+    if f.seekable():
+        f.seek(n, os.SEEK_CUR)
+        return
+    while n > 0:
+        chunk = f.read(min(n, 65536))
+        if not chunk:
+            raise FormatError("truncated archive: unexpected end of entry contents")
+        n -= len(chunk)
 
 
 def match_fnames(fnames: list[str], path: str, name: str) -> bool:
@@ -234,14 +207,13 @@ def match_fnames(fnames: list[str], path: str, name: str) -> bool:
 def to_tar(stdin: IO[bytes], stdout: IO[bytes], args: argparse.Namespace):
     """Convert a WordPress archive to a tar archive."""
     with tarfile.open(fileobj=stdout, mode="w|") as tar:
-        archive = Archive(stdin)
         added_directories: set[str] = set()
         while True:
-            entry = archive.next_entry()
+            entry = read_entry(stdin)
             if entry is None:
                 break
             if not match_fnames(args.fnames, entry.path, entry.name):
-                archive.skip(entry)
+                skip(stdin, entry.size)
                 continue
             tarinfo = entry.to_tarinfo(args)
             parent = os.path.dirname(tarinfo.name) + "/"
@@ -256,13 +228,12 @@ def to_tar(stdin: IO[bytes], stdout: IO[bytes], args: argparse.Namespace):
                 parent_tarinfo.gname = args.group
                 tar.addfile(parent_tarinfo)
                 added_directories.add(parent)
-            tar.addfile(tarinfo, fileobj=archive.file)
+            tar.addfile(tarinfo, fileobj=stdin)
 
 
 def from_tar(stdin: IO[bytes], stdout: IO[bytes], patterns: Sequence[str] = ()):
     """Convert a tar archive to a WordPress archive."""
     with tarfile.open(fileobj=stdin, mode=("r" if stdin.seekable() else "r|")) as tar:
-        archive = Archive(stdout)
         for tarinfo in tar:
             header = EntryHeader.from_tarinfo(tarinfo)
             if header is not None:  # Skip directories, etc.
@@ -270,8 +241,8 @@ def from_tar(stdin: IO[bytes], stdout: IO[bytes], patterns: Sequence[str] = ()):
                     continue
                 file = tar.extractfile(tarinfo)
                 if file is not None:
-                    archive.write(header, file)
-        archive.finalize()
+                    write_entry(stdout, header, file)
+    stdout.write(EOF_BLOCK)
 
 
 def main(
