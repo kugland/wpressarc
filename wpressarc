@@ -177,6 +177,11 @@ def read_entry(f: IO[bytes]) -> Entry | None:
         )
     try:
         name, size, mtime, path = (v.rstrip(b"\0").decode("utf-8") for v in HEADER.unpack(raw))
+        for field, value in (("size", size), ("mtime", mtime)):
+            # int() would also accept signs, spaces and underscores; a
+            # negative size would make skip() seek backwards forever.
+            if not (value.isascii() and value.isdigit()):
+                raise ValueError(f"{field} field is not a decimal number: {value!r}")
         return Entry(normalize(posixpath.join(path, name)), int(size), int(mtime))
     except ValueError as e:  # includes UnicodeDecodeError
         raise FormatError(f"invalid header: {e}") from e
