@@ -5,7 +5,7 @@
 }:
 stdenvNoCC.mkDerivation {
   pname = "wpressarc";
-  version = "2025-12-09";
+  version = "2026-12-08";
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [./wpressarc ./test.py ./test.sh ./test_assets];
