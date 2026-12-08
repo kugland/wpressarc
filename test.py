@@ -4,6 +4,8 @@ import contextlib
 import functools
 import hashlib
 import io
+import os
+import subprocess
 import sys
 import tarfile
 import unittest
@@ -368,6 +370,35 @@ class TestToTarMatrix(unittest.TestCase):
         argv = ["-t", "--owner=owner", "--group=group", "--uid=1234", "--gid=5678", "*.sql"]
         m = read_tar(run(argv, self.wp)[1])[0]
         self.assertEqual((m.uname, m.gname, m.uid, m.gid), ("owner", "group", 1234, 5678))
+
+
+class BrokenPipeOnFlush(io.BytesIO):
+    def flush(self):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+class TestClosedStdout(unittest.TestCase):
+    def test_flush_error_is_reported(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = wpressarc.main(["-t"], io.BytesIO(assets_wpress()), BrokenPipeOnFlush())
+        self.assertEqual(code, 1)
+        self.assertIn("wpressarc: error:", err.getvalue())
+
+    def test_closed_pipe_gives_one_line_error(self):
+        r, w = os.pipe()
+        os.close(r)  # every write to w now fails with EPIPE
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "wpressarc"), "-t"],
+                input=assets_wpress(), stdout=w, stderr=subprocess.PIPE,
+            )
+        finally:
+            os.close(w)
+        stderr = proc.stderr.decode()
+        self.assertEqual(proc.returncode, 1, stderr)
+        self.assertEqual(stderr.count("\n"), 1, stderr)
+        self.assertTrue(stderr.startswith("wpressarc: error:"), stderr)
 
 
 if __name__ == "__main__":
