@@ -22,7 +22,6 @@ if spec.loader is None:
 spec.loader.exec_module(wpressarc)
 
 EntryHeader = wpressarc.EntryHeader
-Archive = wpressarc.Archive
 
 GOLDEN_WPRESS = "dc4f6551d51f47a78998bb44bf2d69235ab36bdb60085f6110d89e1cb059c670"
 ASSETS = ["database.sql", "package.json", "uploads/test.jpg"]
@@ -149,36 +148,46 @@ class TestCorruptInput(unittest.TestCase):
         self.assertIn("a" * 300, err)
 
 
-class TestEntryHeader(unittest.TestCase):
+GOLDEN_HEADER = "a2f29ff31bc22f8ab56c032dda5f5dbac253929ab903cfddd5e632861a59a15e"
+
+
+class TestEntryIO(unittest.TestCase):
+    def test_header_golden(self):
+        buf = io.BytesIO()
+        wpressarc.write_entry(buf, EntryHeader("path", "name", 123, 456), io.BytesIO())
+        self.assertEqual(hashlib.sha256(buf.getvalue()).hexdigest(), GOLDEN_HEADER)
+
     def test_write_read(self):
-        """Test writing and reading a header."""
-        header = EntryHeader("path", "name", 123, 456)
+        entry = EntryHeader("path", "name", 7, 456)
         buf = io.BytesIO()
-        header.write_header(buf)
+        wpressarc.write_entry(buf, entry, io.BytesIO(b"content"))
+        buf.write(wpressarc.EOF_BLOCK)
         buf.seek(0)
-        sha256 = hashlib.sha256()
-        sha256.update(buf.read())
-        self.assertEqual(
-            sha256.hexdigest(),
-            "a2f29ff31bc22f8ab56c032dda5f5dbac253929ab903cfddd5e632861a59a15e",
-        )
-        buf.seek(0)
-        header2 = EntryHeader.read_header(buf)
-        self.assertIsNotNone(header2)
-        if header2 is not None:
-            self.assertEqual(header.path, header2.path)
-            self.assertEqual(header.name, header2.name)
-            self.assertEqual(header.size, header2.size)
-            self.assertEqual(header.mtime, header2.mtime)
+        self.assertEqual(vars(wpressarc.read_entry(buf)), vars(entry))
+        self.assertEqual(buf.read(7), b"content")
+        self.assertIsNone(wpressarc.read_entry(buf))
 
-    def test_write_read_empty(self):
-        """Test writing and reading an empty header."""
-        buf = io.BytesIO()
-        buf.write(b"\0" * wpressarc.HEADER.size)
-        buf.seek(0)
-        header2 = EntryHeader.read_header(buf)
-        self.assertIsNone(header2)
+    def test_read_eof_block(self):
+        self.assertIsNone(wpressarc.read_entry(io.BytesIO(wpressarc.EOF_BLOCK)))
 
+
+class TestSkip(unittest.TestCase):
+    def test_skip_seekable(self):
+        f = io.BytesIO(b"abcdef")
+        wpressarc.skip(f, 4)
+        self.assertEqual(f.read(), b"ef")
+
+    def test_skip_non_seekable(self):
+        f = NonSeekable(b"abcdef")
+        wpressarc.skip(f, 4)
+        self.assertEqual(f.read(), b"ef")
+
+    def test_skip_short_non_seekable(self):
+        with self.assertRaises(wpressarc.FormatError):
+            wpressarc.skip(NonSeekable(b"ab"), 4)
+
+
+class TestEntryHeader(unittest.TestCase):
     def test_from_tarinfo(self):
         """Test converting a TarInfo object to a header."""
         tarinfo = tarfile.TarInfo()
@@ -236,28 +245,6 @@ class TestEntryHeader(unittest.TestCase):
         self.assertEqual(tarinfo.gid, 567)
         self.assertEqual(tarinfo.uname, "owner")
         self.assertEqual(tarinfo.gname, "group")
-
-
-class TestArchive(unittest.TestCase):
-    def test_read_write(self):
-        """Test reading a WordPress archive."""
-        file = io.BytesIO()
-        archive = Archive(file)
-        entry = EntryHeader("path", "name", 7, 456)
-        archive.write(entry, io.BytesIO(b"content"))
-        archive.finalize()
-        archive.file.seek(0)
-        entry2 = archive.next_entry()
-        self.assertIsNotNone(entry2)
-        if entry2 is not None:
-            self.assertEqual(entry.path, entry2.path)
-            self.assertEqual(entry.name, entry2.name)
-            self.assertEqual(entry.size, entry2.size)
-            self.assertEqual(entry.mtime, entry2.mtime)
-            buf = archive.file.read(entry2.size)
-            self.assertEqual(buf, b"content")
-        entry2 = archive.next_entry()
-        self.assertIsNone(entry2)
 
 
 if __name__ == "__main__":
