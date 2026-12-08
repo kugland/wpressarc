@@ -12,11 +12,37 @@ The wpress archive format is a simple format for storing files in a
 directory structure, used by the
 [All-in-One WP Migration plugin](https://wordpress.org/plugins/all-in-one-wp-migration/).
 
+## Requirements
+
+`wpressarc` is a single Python script that uses only the standard
+library, so the only requirement is Python 3.7 or newer. No additional
+packages need to be installed.
+
+To use it without Nix, download the script, make it executable, and put
+it somewhere in your `PATH`:
+
+    curl -LO https://raw.githubusercontent.com/kugland/wpressarc/master/wpressarc
+    chmod +x wpressarc
+    install -m755 wpressarc ~/.local/bin/
+
 ## Usage
 
 ```
 wpressarc --from-tar | --to-tar [OPTIONS] [FILE ...] < INPUT
 ```
+
+## Running with Nix
+
+If you have [Nix](https://nixos.org/) with flakes enabled, you can run
+`wpressarc` directly from this repository without installing it:
+
+    nix run github:kugland/wpressarc -- --to-tar < wordpress.wpress > wordpress.tar
+
+Everything after `--` is passed to `wpressarc` as arguments.
+
+To install it into your user profile:
+
+    nix profile install github:kugland/wpressarc
 
 ## Options to select conversion direction
 
