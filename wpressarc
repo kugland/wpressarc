@@ -94,7 +94,7 @@ import os
 import shutil
 import struct
 import tarfile
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from fnmatch import fnmatch
 from typing import IO, Sequence
 
@@ -117,6 +117,31 @@ class Entry:
     name: str  # canonical relative path, as shown by tar -t, e.g. "uploads/test.jpg"
     size: int
     mtime: int
+
+
+@dataclass(frozen=True)
+class TarAttrs:
+    """Metadata given to tar entries (wpress archives store none of it)."""
+
+    mode: int = 0o644
+    dmode: int = 0o755
+    uid: int = 0
+    gid: int = 0
+    owner: str = "root"
+    group: str = "root"
+
+    def tarinfo(self, name: str, *, is_dir: bool, size: int = 0, mtime: int = 0) -> tarfile.TarInfo:
+        """Create a TarInfo for a file or directory with these attributes."""
+        tarinfo = tarfile.TarInfo(name)
+        tarinfo.type = tarfile.DIRTYPE if is_dir else tarfile.REGTYPE
+        tarinfo.mode = self.dmode if is_dir else self.mode
+        tarinfo.size = size
+        tarinfo.mtime = mtime
+        tarinfo.uid = self.uid
+        tarinfo.gid = self.gid
+        tarinfo.uname = self.owner
+        tarinfo.gname = self.group
+        return tarinfo
 
 
 def normalize(path: str) -> str:
@@ -180,44 +205,35 @@ def skip(f: IO[bytes], n: int) -> None:
         n -= len(chunk)
 
 
-def to_tar(stdin: IO[bytes], stdout: IO[bytes], args: argparse.Namespace):
+def to_tar(
+    src: IO[bytes],
+    dst: IO[bytes],
+    patterns: Sequence[str] = (),
+    attrs: TarAttrs = TarAttrs(),
+) -> None:
     """Convert a WordPress archive to a tar archive."""
-    with tarfile.open(fileobj=stdout, mode="w|") as tar:
+    with tarfile.open(fileobj=dst, mode="w|") as tar:
         added_directories: set[str] = set()
         while True:
-            entry = read_entry(stdin)
+            entry = read_entry(src)
             if entry is None:
                 break
-            if not matches(entry.name, args.fnames):
-                skip(stdin, entry.size)
+            if not matches(entry.name, patterns):
+                skip(src, entry.size)
                 continue
             parts = entry.name.split("/")[:-1]
             for i in range(1, len(parts) + 1):
                 directory = "/".join(parts[:i]) + "/"
                 if directory not in added_directories:
-                    dir_tarinfo = tarfile.TarInfo(directory)
-                    dir_tarinfo.type = tarfile.DIRTYPE
-                    dir_tarinfo.mode = args.dmode
-                    dir_tarinfo.uid = args.uid
-                    dir_tarinfo.gid = args.gid
-                    dir_tarinfo.uname = args.owner
-                    dir_tarinfo.gname = args.group
-                    tar.addfile(dir_tarinfo)
+                    tar.addfile(attrs.tarinfo(directory, is_dir=True))
                     added_directories.add(directory)
-            tarinfo = tarfile.TarInfo(entry.name)
-            tarinfo.size = entry.size
-            tarinfo.mtime = entry.mtime
-            tarinfo.mode = args.mode
-            tarinfo.uid = args.uid
-            tarinfo.gid = args.gid
-            tarinfo.uname = args.owner
-            tarinfo.gname = args.group
-            tar.addfile(tarinfo, fileobj=stdin)
+            tarinfo = attrs.tarinfo(entry.name, is_dir=False, size=entry.size, mtime=entry.mtime)
+            tar.addfile(tarinfo, fileobj=src)
 
 
-def from_tar(stdin: IO[bytes], stdout: IO[bytes], patterns: Sequence[str] = ()):
+def from_tar(src: IO[bytes], dst: IO[bytes], patterns: Sequence[str] = ()) -> None:
     """Convert a tar archive to a WordPress archive."""
-    with tarfile.open(fileobj=stdin, mode=("r" if stdin.seekable() else "r|")) as tar:
+    with tarfile.open(fileobj=src, mode=("r" if src.seekable() else "r|")) as tar:
         for tarinfo in tar:
             if tarinfo.type != tarfile.REGTYPE:  # Skip directories, etc.
                 continue
@@ -226,8 +242,32 @@ def from_tar(stdin: IO[bytes], stdout: IO[bytes], patterns: Sequence[str] = ()):
                 continue
             file = tar.extractfile(tarinfo)
             if file is not None:
-                write_entry(stdout, entry, file)
-    stdout.write(EOF_BLOCK)
+                write_entry(dst, entry, file)
+    dst.write(EOF_BLOCK)
+
+
+def octal_mode(s: str) -> int:
+    """Parse an octal permission mode; set[ug]id and sticky bits are dropped."""
+    return int(s, 8) & 0o777
+
+
+def non_negative_int(s: str) -> int:
+    """Parse a non-negative integer (a user or group ID)."""
+    value = int(s)
+    if value < 0:
+        raise ValueError(s)
+    return value
+
+
+class HelpAction(argparse.Action):
+    """Print the module docstring and exit, before required options are checked."""
+
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(__doc__.strip())
+        parser.exit()
 
 
 def main(
@@ -242,53 +282,39 @@ def main(
         stdout = sys.stdout.buffer
 
     parser = argparse.ArgumentParser(prog="wpressarc", add_help=False)
-    parser.add_argument("--to-tar", "-t", action="store_true")
-    parser.add_argument("--from-tar", "-f", action="store_true")
-    parser.add_argument("--uid", "-u", type=int)
-    parser.add_argument("--gid", "-g", type=int)
-    parser.add_argument("--owner", "-U")
-    parser.add_argument("--group", "-G")
-    parser.add_argument("--mode", "-m")
-    parser.add_argument("--dmode", "-d")
-    parser.add_argument("--help", "-h", action="store_true")
+    parser.add_argument("--help", "-h", action=HelpAction)
+    direction = parser.add_mutually_exclusive_group(required=True)
+    direction.add_argument("--to-tar", "-t", action="store_true")
+    direction.add_argument("--from-tar", "-f", action="store_true")
+    # Tar attributes default to SUPPRESS, so only options actually given
+    # appear in the namespace.
+    attr = dict(default=argparse.SUPPRESS)
+    parser.add_argument("--mode", "-m", type=octal_mode, **attr)
+    parser.add_argument("--dmode", "-d", type=octal_mode, **attr)
+    parser.add_argument("--uid", "-u", type=non_negative_int, **attr)
+    parser.add_argument("--gid", "-g", type=non_negative_int, **attr)
+    parser.add_argument("--owner", "-U", **attr)
+    parser.add_argument("--group", "-G", **attr)
     parser.add_argument("fnames", nargs="*")
 
     args = parser.parse_args(argv)
-
-    if args.help:
-        print(__doc__.strip())
-        return 0
-
-    if [args.to_tar, args.from_tar].count(True) != 1:
-        print(__doc__.strip(), file=sys.stderr)
-        return 1
+    given = sorted(vars(args).keys() & {f.name for f in fields(TarAttrs)})
+    if args.from_tar and given:
+        parser.error(
+            "the following arguments are not allowed with --from-tar: "
+            + ", ".join("--" + name for name in given)
+        )
 
     try:
-        run_conversion(parser, args, stdin, stdout)
+        if args.from_tar:
+            from_tar(stdin, stdout, args.fnames)
+        else:
+            to_tar(stdin, stdout, args.fnames, TarAttrs(**{k: getattr(args, k) for k in given}))
     except (FormatError, tarfile.TarError, EOFError, OSError) as e:
         print(f"wpressarc: error: {e}", file=sys.stderr)
         return 1
     stdout.flush()
     return 0
-
-
-def run_conversion(parser, args, stdin, stdout):
-    if args.from_tar:
-        if [args.uid, args.gid, args.owner, args.group, args.mode].count(None) != 5:
-            parser.error(
-                "the following arguments are not allowed in combination with --from-tar:\n"
-                "--uid, --gid, --owner, --group, --mode, --dmode"
-            )
-        from_tar(stdin, stdout, args.fnames)
-    else:
-        args.uid = args.uid or 0
-        args.gid = args.gid or 0
-        args.owner = args.owner or "root"
-        args.group = args.group or "root"
-        (args.mode, args.dmode) = (args.mode or "644", args.dmode or "755")
-        args.mode = int(args.mode, 8) & 0o777  # No set[ug]id or sticky bits :-)
-        args.dmode = int(args.dmode, 8) & 0o777
-        to_tar(stdin, stdout, args)
 
 
 if __name__ == "__main__":

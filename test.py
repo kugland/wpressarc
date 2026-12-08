@@ -231,5 +231,54 @@ class TestNames(unittest.TestCase):
         self.assertEqual(fields[3].rstrip(b"\0"), b".")
 
 
+class TestTarAttrs(unittest.TestCase):
+    def test_tarinfo_file_and_dir(self):
+        attrs = wpressarc.TarAttrs(mode=0o600, uid=1, gid=2, owner="o", group="g")
+        f = attrs.tarinfo("x", is_dir=False, size=3, mtime=5)
+        self.assertEqual(
+            (f.name, f.type, f.mode, f.size, f.mtime, f.uid, f.gid, f.uname, f.gname),
+            ("x", tarfile.REGTYPE, 0o600, 3, 5, 1, 2, "o", "g"),
+        )
+        d = attrs.tarinfo("x/", is_dir=True)
+        self.assertEqual((d.type, d.mode, d.size), (tarfile.DIRTYPE, 0o755, 0))
+
+    def test_to_tar_library_defaults(self):
+        out = io.BytesIO()
+        wpressarc.to_tar(io.BytesIO(assets_wpress()), out)
+        members = read_tar(out.getvalue())
+        self.assertEqual(len(members), 4)
+        self.assertTrue(all((m.uname, m.gname, m.uid, m.gid) == ("root", "root", 0, 0) for m in members))
+
+
+class TestCLIErrors(unittest.TestCase):
+    def setUp(self):
+        self.wp = assets_wpress()
+
+    def test_from_tar_rejects_dmode(self):
+        code, _, err = run(["-f", "--dmode", "700"], assets_tar())
+        self.assertEqual(code, 2)
+        self.assertIn("--dmode", err)
+
+    def test_from_tar_rejects_every_attr(self):
+        for opt in ["--mode=600", "--dmode=700", "--uid=1", "--gid=1", "--owner=x", "--group=x"]:
+            with self.subTest(opt=opt):
+                self.assertEqual(run(["-f", opt], assets_tar())[0], 2)
+
+    def test_invalid_values_are_usage_errors(self):
+        for argv in (["-t", "--mode", "999"], ["-t", "--dmode=8"], ["-t", "--uid=-1"], ["-t", "--gid=x"]):
+            with self.subTest(argv=argv):
+                code, _, err = run(argv, self.wp)
+                self.assertEqual(code, 2)
+                self.assertNotIn("Traceback", err)
+        self.assertIn("invalid octal_mode value", run(["-t", "--mode", "999"], self.wp)[2])
+
+    def test_mode_masks_special_bits(self):
+        self.assertEqual(read_tar(run(["-t", "--mode=4755", "*.sql"], self.wp)[1])[0].mode, 0o755)
+
+    def test_direction_required_and_exclusive(self):
+        self.assertEqual(run([])[0], 2)
+        self.assertEqual(run(["-t", "-f"])[0], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
