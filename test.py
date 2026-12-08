@@ -334,6 +334,12 @@ class TestTarMemberTypes(unittest.TestCase):
         tar = build_tar([(ti("d/", tarfile.DIRTYPE), None), (ti("d/f", size=1), b"x")])
         self.assertEqual(run(["-f"], tar)[2], "")
 
+    def test_non_utf8_name_is_an_error(self):
+        tar = build_tar([(ti("caf\udce9.txt", size=1), b"x")], fmt=tarfile.GNU_FORMAT)
+        code, _, err = run(["-f"], tar)
+        self.assertEqual(code, 1)
+        self.assertIn("file name is not valid UTF-8", err)
+
     def test_fractional_mtime(self):
         out = run(["-f"], build_tar([(ti("f", size=1, mtime=1.75), b"x")]))[1]
         self.assertEqual(wpressarc.read_entry(io.BytesIO(out)), wpressarc.Entry("f", 1, 1))

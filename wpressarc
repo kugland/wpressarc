@@ -191,7 +191,11 @@ def write_entry(f: IO[bytes], entry: Entry, src: IO[bytes]) -> None:
     """Write an entry header followed by the entry's contents, read from src."""
     path = posixpath.dirname(entry.name) or "."
     values = (posixpath.basename(entry.name), entry.size, entry.mtime, path)
-    encoded = [str(value).encode("utf-8") for value in values]
+    try:
+        encoded = [str(value).encode("utf-8") for value in values]
+    except UnicodeEncodeError:
+        # tarfile decodes undecodable names with surrogateescape.
+        raise FormatError(f"file name is not valid UTF-8: {entry.name!r}") from None
     for (field, size), data in zip(HEADER_FIELDS, encoded):
         if len(data) > size:
             raise FormatError(
