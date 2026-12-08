@@ -85,11 +85,12 @@ details.
 """
 
 from __future__ import annotations
+import argparse
 import sys
 import os
 import tarfile
 from fnmatch import fnmatch
-from typing import IO
+from typing import IO, Sequence
 
 
 class EntryHeader:
@@ -219,7 +220,7 @@ def match_fnames(fnames: list[str], path: str, name: str) -> bool:
 
 def to_tar(stdin: IO[bytes], stdout: IO[bytes], args: argparse.Namespace):
     """Convert a WordPress archive to a tar archive."""
-    with tarfile.open(fileobj=stdout, mode=("w" if stdout.seekable() else "w|")) as tar:
+    with tarfile.open(fileobj=stdout, mode="w|") as tar:
         archive = Archive(stdin)
         added_directories: set[str] = set()
         while True:
@@ -243,17 +244,16 @@ def to_tar(stdin: IO[bytes], stdout: IO[bytes], args: argparse.Namespace):
                 tar.addfile(parent_tarinfo)
                 added_directories.add(parent)
             tar.addfile(tarinfo, fileobj=archive.file)
-        tar.close()
 
 
-def from_tar(stdin: IO[bytes], stdout: IO[bytes]):
+def from_tar(stdin: IO[bytes], stdout: IO[bytes], patterns: Sequence[str] = ()):
     """Convert a tar archive to a WordPress archive."""
     with tarfile.open(fileobj=stdin, mode=("r" if stdin.seekable() else "r|")) as tar:
         archive = Archive(stdout)
         for tarinfo in tar:
             header = EntryHeader.from_tarinfo(tarinfo)
             if header is not None:  # Skip directories, etc.
-                if not match_fnames(args.fnames, header.path, header.name):
+                if not match_fnames(list(patterns), header.path, header.name):
                     continue
                 file = tar.extractfile(tarinfo)
                 if file is not None:
@@ -261,14 +261,16 @@ def from_tar(stdin: IO[bytes], stdout: IO[bytes]):
         archive.finalize()
 
 
-def show_help(error: bool = False):
-    """Show the help text."""
-    print(__doc__.strip(), file=sys.stderr if error else sys.stdout)
-    sys.exit(1 if error else 0)
-
-
-if __name__ == "__main__":
-    import argparse
+def main(
+    argv: Sequence[str] | None = None,
+    stdin: IO[bytes] | None = None,
+    stdout: IO[bytes] | None = None,
+) -> int:
+    """Run the command line interface; return the exit status."""
+    if stdin is None:
+        stdin = sys.stdin.buffer
+    if stdout is None:
+        stdout = sys.stdout.buffer
 
     parser = argparse.ArgumentParser(prog="wpressarc", add_help=False)
     parser.add_argument("--to-tar", "-t", action="store_true")
@@ -282,37 +284,35 @@ if __name__ == "__main__":
     parser.add_argument("--help", "-h", action="store_true")
     parser.add_argument("fnames", nargs="*")
 
-    # Parse the command line arguments
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.help:
-        show_help(error=False)
+        print(__doc__.strip())
+        return 0
 
     if [args.to_tar, args.from_tar].count(True) != 1:
-        show_help(error=True)
+        print(__doc__.strip(), file=sys.stderr)
+        return 1
 
-    stdin = os.fdopen(sys.stdin.fileno(), "rb")
-    stdout = os.fdopen(sys.stdout.fileno(), "wb")
+    if args.from_tar:
+        if [args.uid, args.gid, args.owner, args.group, args.mode].count(None) != 5:
+            parser.error(
+                "the following arguments are not allowed in combination with --from-tar:\n"
+                "--uid, --gid, --owner, --group, --mode, --dmode"
+            )
+        from_tar(stdin, stdout, args.fnames)
+    else:
+        args.uid = args.uid or 0
+        args.gid = args.gid or 0
+        args.owner = args.owner or "root"
+        args.group = args.group or "root"
+        (args.mode, args.dmode) = (args.mode or "644", args.dmode or "755")
+        args.mode = int(args.mode, 8) & 0o777  # No set[ug]id or sticky bits :-)
+        args.dmode = int(args.dmode, 8) & 0o777
+        to_tar(stdin, stdout, args)
+    stdout.flush()
+    return 0
 
-    try:
-        if args.from_tar:
-            if [args.uid, args.gid, args.owner, args.group, args.mode].count(None) != 5:
-                parser.error(
-                    "the following arguments are not allowed in combination with --from-tar:\n"
-                    "--uid, --gid, --owner, --group, --mode, --dmode"
-                )
-            from_tar(stdin, stdout)
-        elif args.to_tar:
-            args.uid = args.uid or 0
-            args.gid = args.gid or 0
-            args.owner = args.owner or "root"
-            args.group = args.group or "root"
-            (args.mode, args.dmode) = (args.mode or "644", args.dmode or "755")
-            args.mode = int(args.mode, 8) & 0o777  # No set[ug]id or sticky bits :-)
-            args.dmode = int(args.dmode, 8) & 0o777
-            to_tar(stdin, stdout, args)
-        else:
-            show_help(error=True)
-    finally:
-        stdin.close()
-        stdout.close()
+
+if __name__ == "__main__":
+    sys.exit(main())

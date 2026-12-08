@@ -1,14 +1,19 @@
 from __future__ import annotations
 
-import unittest
+import contextlib
+import functools
 import hashlib
 import argparse
-import tarfile
 import io
-from importlib.util import spec_from_loader, module_from_spec
+import tarfile
+import unittest
 from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
 
-spec = spec_from_loader("wpressarc", SourceFileLoader("wpressarc", "./wpressarc"))
+ROOT = Path(__file__).resolve().parent
+
+spec = spec_from_loader("wpressarc", SourceFileLoader("wpressarc", str(ROOT / "wpressarc")))
 if spec is None:
     raise ImportError("Unable to load wpressarc")
 wpressarc = module_from_spec(spec)
@@ -18,6 +23,93 @@ spec.loader.exec_module(wpressarc)
 
 EntryHeader = wpressarc.EntryHeader
 Archive = wpressarc.Archive
+
+GOLDEN_WPRESS = "dc4f6551d51f47a78998bb44bf2d69235ab36bdb60085f6110d89e1cb059c670"
+ASSETS = ["database.sql", "package.json", "uploads/test.jpg"]
+
+
+class NonSeekable(io.BytesIO):
+    """A byte stream that behaves like a pipe."""
+
+    def seekable(self):
+        return False
+
+    def seek(self, *args):
+        raise io.UnsupportedOperation("seek")
+
+
+def run(argv, data=b"", *, seekable=True):
+    """Run wpressarc's main() in-process; return (exit code, stdout, stderr)."""
+    stdin = io.BytesIO(data) if seekable else NonSeekable(data)
+    stdout = io.BytesIO()
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        try:
+            code = wpressarc.main(argv, stdin, stdout)
+        except SystemExit as e:
+            code = e.code
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def build_tar(members, *, fmt=tarfile.PAX_FORMAT, compression=""):
+    """Build a tar archive from (TarInfo, data or None) pairs."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:" + compression, format=fmt) as tar:
+        for tarinfo, data in members:
+            tar.addfile(tarinfo, None if data is None else io.BytesIO(data))
+    return buf.getvalue()
+
+
+def make_tar(files, *, mtime=315532800, compression=""):
+    """Build a tar archive of regular files, in dict order, names verbatim."""
+    members = []
+    for name, data in files.items():
+        tarinfo = tarfile.TarInfo(name)
+        tarinfo.size = len(data)
+        tarinfo.mtime = mtime
+        members.append((tarinfo, data))
+    return build_tar(members, compression=compression)
+
+
+def assets_tar():
+    """The test_assets tar used by the golden hash (./-prefixed, 1980 mtime)."""
+    return make_tar({"./" + n: (ROOT / "test_assets" / n).read_bytes() for n in ASSETS})
+
+
+@functools.lru_cache(maxsize=None)
+def assets_wpress():
+    return run(["-f"], assets_tar())[1]
+
+
+def read_tar(data):
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        return tar.getmembers()
+
+
+def names(data):
+    return [m.name for m in read_tar(data)]
+
+
+class TestMain(unittest.TestCase):
+    def test_golden_wpress(self):
+        code, wp, _ = run(["-f"], assets_tar())
+        self.assertEqual(code, 0)
+        self.assertEqual(hashlib.sha256(wp).hexdigest(), GOLDEN_WPRESS)
+
+    def test_round_trip(self):
+        wp = assets_wpress()
+        code, tar, _ = run(["-t"], wp)
+        self.assertEqual(code, 0)
+        self.assertEqual(run(["-f"], tar)[1], wp)
+
+    def test_help_returns_zero(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run(["-h"])[0], 0)
+
+    def test_from_tar_as_library(self):
+        out = io.BytesIO()
+        wpressarc.from_tar(io.BytesIO(assets_tar()), out, ["*.sql"])
+        self.assertEqual(names(run(["-t"], out.getvalue())[1]), ["database.sql"])
 
 
 class TestEntryHeader(unittest.TestCase):
