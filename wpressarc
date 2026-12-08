@@ -74,8 +74,10 @@ wpress archive format does not store file permission, ownership, and
 other metadata, and it also does not store any metadata for the
 directories (in fact, it does not even store the directory entries).
 
-When the FILE arguments are specified, they are interpreted as patterns
-to match against the file names in the archive. If stdin is seekable,
+When the FILE arguments are specified, they are interpreted as shell
+patterns to match against the file names in the archive, as shown by
+`tar -t` (e.g. `database.sql` or `uploads/*.jpg`). A leading `./` in a
+pattern is ignored. Note that `*` also matches `/`. If stdin is seekable,
 i.e. if it is redirected directly from a file, then the unmatched
 entries will be skipped entirely, which will be much faster than reading
 and discarding the entries.
@@ -86,11 +88,13 @@ details.
 
 from __future__ import annotations
 import argparse
+import posixpath
 import sys
 import os
 import shutil
 import struct
 import tarfile
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import IO, Sequence
 
@@ -106,54 +110,34 @@ class FormatError(Exception):
     """A wpress archive is malformed, or an entry cannot be stored in one."""
 
 
-class EntryHeader:
-    """Header for a single entry in a WordPress archive."""
+@dataclass(frozen=True)
+class Entry:
+    """A file in a wpress archive."""
 
-    path: str
-    name: str
+    name: str  # canonical relative path, as shown by tar -t, e.g. "uploads/test.jpg"
     size: int
     mtime: int
 
-    def __init__(self, path: str, name: str, size: int, mtime: int):
-        """Create a new entry header."""
-        self.path = path
-        self.name = name
-        self.size = size
-        self.mtime = mtime
 
-    def to_tarinfo(self, args: argparse.Namespace) -> tarfile.TarInfo:
-        """Convert the header to a TarInfo object."""
-        tarinfo = tarfile.TarInfo()
-        name = os.path.join(self.path, self.name)
-        if name.startswith("./"):
-            name = name[2:]
-        if name.startswith("/"):
-            name = name[1:]
-        tarinfo.name = name
-        tarinfo.size = self.size
-        tarinfo.mtime = self.mtime
-        tarinfo.type = tarfile.REGTYPE
-        tarinfo.mode = args.mode
-        tarinfo.uid = args.uid
-        tarinfo.gid = args.gid
-        tarinfo.uname = args.owner
-        tarinfo.gname = args.group
-        return tarinfo
-
-    @staticmethod
-    def from_tarinfo(tarinfo: tarfile.TarInfo) -> EntryHeader | None:
-        """Convert a TarInfo object to a header."""
-        if tarinfo.type != tarfile.REGTYPE:  # Skip directories, etc.
-            return None
-        path = os.path.dirname(tarinfo.name)
+def normalize(path: str) -> str:
+    """Strip leading "./" and "/" components from a path."""
+    while True:
         if path.startswith("./"):
             path = path[2:]
-        path = "." if path == "" else path
-        name = os.path.basename(tarinfo.name)
-        return EntryHeader(path, name, tarinfo.size, tarinfo.mtime)
+        elif path.startswith("/"):
+            path = path[1:]
+        else:
+            return path
 
 
-def read_entry(f: IO[bytes]) -> EntryHeader | None:
+def matches(name: str, patterns: Sequence[str]) -> bool:
+    """Check if a name matches any of the patterns (all names match if there are none)."""
+    if not patterns:
+        return True
+    return any(fnmatch(name, normalize(pattern)) for pattern in patterns)
+
+
+def read_entry(f: IO[bytes]) -> Entry | None:
     """Read the next entry header; None at the end-of-archive block."""
     raw = f.read(HEADER.size)
     if raw == EOF_BLOCK:
@@ -164,20 +148,21 @@ def read_entry(f: IO[bytes]) -> EntryHeader | None:
         )
     try:
         name, size, mtime, path = (v.rstrip(b"\0").decode("utf-8") for v in HEADER.unpack(raw))
-        return EntryHeader(path, name, int(size), int(mtime))
+        return Entry(normalize(posixpath.join(path, name)), int(size), int(mtime))
     except ValueError as e:  # includes UnicodeDecodeError
         raise FormatError(f"invalid header: {e}") from e
 
 
-def write_entry(f: IO[bytes], entry: EntryHeader, src: IO[bytes]) -> None:
+def write_entry(f: IO[bytes], entry: Entry, src: IO[bytes]) -> None:
     """Write an entry header followed by the entry's contents, read from src."""
-    values = (entry.name, entry.size, entry.mtime, entry.path)
+    path = posixpath.dirname(entry.name) or "."
+    values = (posixpath.basename(entry.name), entry.size, entry.mtime, path)
     encoded = [str(value).encode("utf-8") for value in values]
     for (field, size), data in zip(HEADER_FIELDS, encoded):
         if len(data) > size:
             raise FormatError(
                 f"{field} field too long ({len(data)} bytes, max {size}): "
-                f"{os.path.join(entry.path, entry.name)}"
+                f"{entry.name}"
             )
     f.write(HEADER.pack(*encoded))
     shutil.copyfileobj(src, f)
@@ -195,15 +180,6 @@ def skip(f: IO[bytes], n: int) -> None:
         n -= len(chunk)
 
 
-def match_fnames(fnames: list[str], path: str, name: str) -> bool:
-    """Check if a file name matches any of the patterns."""
-    if not fnames:  # No patterns, match everything
-        return True
-    if any(fnmatch(os.path.join(path, name), pattern) for pattern in fnames):
-        return True
-    return False
-
-
 def to_tar(stdin: IO[bytes], stdout: IO[bytes], args: argparse.Namespace):
     """Convert a WordPress archive to a tar archive."""
     with tarfile.open(fileobj=stdout, mode="w|") as tar:
@@ -212,22 +188,30 @@ def to_tar(stdin: IO[bytes], stdout: IO[bytes], args: argparse.Namespace):
             entry = read_entry(stdin)
             if entry is None:
                 break
-            if not match_fnames(args.fnames, entry.path, entry.name):
+            if not matches(entry.name, args.fnames):
                 skip(stdin, entry.size)
                 continue
-            tarinfo = entry.to_tarinfo(args)
-            parent = os.path.dirname(tarinfo.name) + "/"
-            if parent not in ["/", "./"] and parent not in added_directories:
-                parent_tarinfo = tarfile.TarInfo()
-                parent_tarinfo.name = parent
-                parent_tarinfo.type = tarfile.DIRTYPE
-                parent_tarinfo.mode = args.dmode
-                parent_tarinfo.uid = args.uid
-                parent_tarinfo.gid = args.gid
-                parent_tarinfo.uname = args.owner
-                parent_tarinfo.gname = args.group
-                tar.addfile(parent_tarinfo)
-                added_directories.add(parent)
+            parts = entry.name.split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                directory = "/".join(parts[:i]) + "/"
+                if directory not in added_directories:
+                    dir_tarinfo = tarfile.TarInfo(directory)
+                    dir_tarinfo.type = tarfile.DIRTYPE
+                    dir_tarinfo.mode = args.dmode
+                    dir_tarinfo.uid = args.uid
+                    dir_tarinfo.gid = args.gid
+                    dir_tarinfo.uname = args.owner
+                    dir_tarinfo.gname = args.group
+                    tar.addfile(dir_tarinfo)
+                    added_directories.add(directory)
+            tarinfo = tarfile.TarInfo(entry.name)
+            tarinfo.size = entry.size
+            tarinfo.mtime = entry.mtime
+            tarinfo.mode = args.mode
+            tarinfo.uid = args.uid
+            tarinfo.gid = args.gid
+            tarinfo.uname = args.owner
+            tarinfo.gname = args.group
             tar.addfile(tarinfo, fileobj=stdin)
 
 
@@ -235,13 +219,14 @@ def from_tar(stdin: IO[bytes], stdout: IO[bytes], patterns: Sequence[str] = ()):
     """Convert a tar archive to a WordPress archive."""
     with tarfile.open(fileobj=stdin, mode=("r" if stdin.seekable() else "r|")) as tar:
         for tarinfo in tar:
-            header = EntryHeader.from_tarinfo(tarinfo)
-            if header is not None:  # Skip directories, etc.
-                if not match_fnames(list(patterns), header.path, header.name):
-                    continue
-                file = tar.extractfile(tarinfo)
-                if file is not None:
-                    write_entry(stdout, header, file)
+            if tarinfo.type != tarfile.REGTYPE:  # Skip directories, etc.
+                continue
+            entry = Entry(normalize(tarinfo.name), tarinfo.size, tarinfo.mtime)
+            if not matches(entry.name, patterns):
+                continue
+            file = tar.extractfile(tarinfo)
+            if file is not None:
+                write_entry(stdout, entry, file)
     stdout.write(EOF_BLOCK)
 
 

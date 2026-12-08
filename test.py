@@ -3,8 +3,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
-import argparse
 import io
+import sys
 import tarfile
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -19,9 +19,9 @@ if spec is None:
 wpressarc = module_from_spec(spec)
 if spec.loader is None:
     raise ImportError("Unable to load wpressarc")
+sys.modules["wpressarc"] = wpressarc  # dataclasses resolve annotations via sys.modules
 spec.loader.exec_module(wpressarc)
 
-EntryHeader = wpressarc.EntryHeader
 
 GOLDEN_WPRESS = "dc4f6551d51f47a78998bb44bf2d69235ab36bdb60085f6110d89e1cb059c670"
 ASSETS = ["database.sql", "package.json", "uploads/test.jpg"]
@@ -154,16 +154,16 @@ GOLDEN_HEADER = "a2f29ff31bc22f8ab56c032dda5f5dbac253929ab903cfddd5e632861a59a15
 class TestEntryIO(unittest.TestCase):
     def test_header_golden(self):
         buf = io.BytesIO()
-        wpressarc.write_entry(buf, EntryHeader("path", "name", 123, 456), io.BytesIO())
+        wpressarc.write_entry(buf, wpressarc.Entry("path/name", 123, 456), io.BytesIO())
         self.assertEqual(hashlib.sha256(buf.getvalue()).hexdigest(), GOLDEN_HEADER)
 
     def test_write_read(self):
-        entry = EntryHeader("path", "name", 7, 456)
+        entry = wpressarc.Entry("uploads/test.jpg", 7, 456)
         buf = io.BytesIO()
         wpressarc.write_entry(buf, entry, io.BytesIO(b"content"))
         buf.write(wpressarc.EOF_BLOCK)
         buf.seek(0)
-        self.assertEqual(vars(wpressarc.read_entry(buf)), vars(entry))
+        self.assertEqual(wpressarc.read_entry(buf), entry)
         self.assertEqual(buf.read(7), b"content")
         self.assertIsNone(wpressarc.read_entry(buf))
 
@@ -187,64 +187,48 @@ class TestSkip(unittest.TestCase):
             wpressarc.skip(NonSeekable(b"ab"), 4)
 
 
-class TestEntryHeader(unittest.TestCase):
-    def test_from_tarinfo(self):
-        """Test converting a TarInfo object to a header."""
-        tarinfo = tarfile.TarInfo()
-        tarinfo.name = "path/name"
-        tarinfo.size = 123
-        tarinfo.mtime = 456
-        tarinfo.type = tarfile.REGTYPE
-        header = EntryHeader.from_tarinfo(tarinfo)
-        self.assertIsNotNone(header)
-        if header is not None:
-            self.assertEqual(header.path, "path")
-            self.assertEqual(header.name, "name")
-            self.assertEqual(header.size, 123)
-            self.assertEqual(header.mtime, 456)
+def kinds(data):
+    return [(m.name, m.type, m.mode) for m in read_tar(data)]
 
-    def test_from_tarinfo_dotdir(self):
-        """Test converting a TarInfo object to a header."""
-        tarinfo = tarfile.TarInfo()
-        tarinfo.name = "name"
-        tarinfo.size = 123
-        tarinfo.mtime = 456
-        tarinfo.type = tarfile.REGTYPE
-        header = EntryHeader.from_tarinfo(tarinfo)
-        self.assertIsNotNone(header)
-        if header is not None:
-            self.assertEqual(header.path, ".")
-            self.assertEqual(header.name, "name")
-            self.assertEqual(header.size, 123)
-            self.assertEqual(header.mtime, 456)
 
-    def test_from_tarinfo_dir(self):
-        """Test converting a TarInfo object to a header."""
-        tarinfo = tarfile.TarInfo()
-        tarinfo.name = "path/name"
-        tarinfo.size = 123
-        tarinfo.mtime = 456
-        tarinfo.type = tarfile.DIRTYPE
-        header = EntryHeader.from_tarinfo(tarinfo)
-        self.assertIsNone(header)
+class TestNames(unittest.TestCase):
+    def setUp(self):
+        self.wp = assets_wpress()
 
-    def test_to_tarinfo(self):
-        """Test converting a header to a TarInfo object."""
-        header = EntryHeader("path", "name", 123, 456)
-        tarinfo = header.to_tarinfo(
-            argparse.Namespace(
-                mode=0o755, uid=234, gid=567, owner="owner", group="group"
-            )
+    def test_normalize(self):
+        self.assertEqual(wpressarc.normalize("./a/b"), "a/b")
+        self.assertEqual(wpressarc.normalize("/./a"), "a")
+        self.assertEqual(wpressarc.normalize("a/../b"), "a/../b")
+
+    def test_pattern_matches_tar_listing_name(self):
+        self.assertEqual(names(run(["-t", "database.sql"], self.wp)[1]), ["database.sql"])
+
+    def test_dot_slash_pattern_still_matches(self):
+        self.assertEqual(names(run(["-t", "./database.sql"], self.wp)[1]), ["database.sql"])
+        self.assertEqual(
+            names(run(["-t", "./uploads/*"], self.wp)[1]), ["uploads", "uploads/test.jpg"]
         )
-        self.assertEqual(tarinfo.name, "path/name")
-        self.assertEqual(tarinfo.size, 123)
-        self.assertEqual(tarinfo.mtime, 456)
-        self.assertEqual(tarinfo.type, tarfile.REGTYPE)
-        self.assertEqual(tarinfo.mode, 0o755)
-        self.assertEqual(tarinfo.uid, 234)
-        self.assertEqual(tarinfo.gid, 567)
-        self.assertEqual(tarinfo.uname, "owner")
-        self.assertEqual(tarinfo.gname, "group")
+
+    def test_all_ancestors_emitted(self):
+        wp = run(["-f"], make_tar({"a/b/c.txt": b"abc"}))[1]
+        self.assertEqual(
+            kinds(run(["-t", "--dmode", "700"], wp)[1]),
+            [
+                ("a", tarfile.DIRTYPE, 0o700),
+                ("a/b", tarfile.DIRTYPE, 0o700),
+                ("a/b/c.txt", tarfile.REGTYPE, 0o644),
+            ],
+        )
+
+    def test_directory_emitted_once(self):
+        wp = run(["-f"], make_tar({"a/x": b"1", "b/y": b"2", "a/z": b"3"}))[1]
+        self.assertEqual(names(run(["-t"], wp)[1]), ["a", "a/x", "b", "b/y", "a/z"])
+
+    def test_root_file_stored_with_dot_path(self):
+        buf = io.BytesIO()
+        wpressarc.write_entry(buf, wpressarc.Entry("database.sql", 0, 0), io.BytesIO())
+        fields = wpressarc.HEADER.unpack(buf.getvalue()[: wpressarc.HEADER.size])
+        self.assertEqual(fields[3].rstrip(b"\0"), b".")
 
 
 if __name__ == "__main__":
