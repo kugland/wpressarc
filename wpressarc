@@ -233,7 +233,8 @@ def to_tar(
 
 def from_tar(src: IO[bytes], dst: IO[bytes], patterns: Sequence[str] = ()) -> None:
     """Convert a tar archive to a WordPress archive."""
-    with tarfile.open(fileobj=src, mode=("r" if src.seekable() else "r|")) as tar:
+    # "*" auto-detects compression in both random-access and stream mode.
+    with tarfile.open(fileobj=src, mode=("r:*" if src.seekable() else "r|*")) as tar:
         for tarinfo in tar:
             if tarinfo.type != tarfile.REGTYPE:  # Skip directories, etc.
                 continue

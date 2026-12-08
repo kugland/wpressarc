@@ -280,5 +280,22 @@ class TestCLIErrors(unittest.TestCase):
         self.assertEqual(run(["-t", "-f"])[0], 2)
 
 
+class TestCompressedInput(unittest.TestCase):
+    def test_gzip_seekable_and_piped(self):
+        files = {"a.txt": b"hello", "d/b.txt": b"world"}
+        expected = run(["-f"], make_tar(files))[1]
+        gz = make_tar(files, compression="gz")
+        for seekable in (True, False):
+            with self.subTest(seekable=seekable):
+                self.assertEqual(run(["-f"], gz, seekable=seekable)[:2], (0, expected))
+
+    def test_non_tar_input(self):
+        for seekable in (True, False):
+            with self.subTest(seekable=seekable):
+                code, _, err = run(["-f"], b"not a tar archive\n" * 64, seekable=seekable)
+                self.assertEqual(code, 1)
+                self.assertIn("wpressarc: error:", err)
+
+
 if __name__ == "__main__":
     unittest.main()
