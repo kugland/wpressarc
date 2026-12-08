@@ -340,10 +340,14 @@ def main(
             from_tar(stdin, stdout, args.fnames)
         else:
             to_tar(stdin, stdout, args.fnames, TarAttrs(**{k: getattr(args, k) for k in given}))
+        stdout.flush()
     except (FormatError, tarfile.TarError, EOFError, OSError) as e:
         print(f"wpressarc: error: {e}", file=sys.stderr)
+        if isinstance(e, BrokenPipeError) and stdout is sys.stdout.buffer:
+            # Python flushes stdout again at exit; send that flush to
+            # /dev/null so it does not print a second, unrelated error.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 1
-    stdout.flush()
     return 0
 
 
