@@ -330,5 +330,30 @@ class TestTarMemberTypes(unittest.TestCase):
         self.assertEqual(wpressarc.read_entry(io.BytesIO(out)), wpressarc.Entry("f", 1, 1))
 
 
+class TestToTarMatrix(unittest.TestCase):
+    def setUp(self):
+        self.wp = assets_wpress()
+
+    def test_list_all(self):
+        self.assertEqual(
+            sorted(names(run(["-t"], self.wp)[1])),
+            ["database.sql", "package.json", "uploads", "uploads/test.jpg"],
+        )
+
+    def test_patterns_seekable_and_piped(self):
+        for seekable in (True, False):
+            with self.subTest(seekable=seekable):
+                out = run(["-t", "*.sql", "*.json"], self.wp, seekable=seekable)[1]
+                self.assertEqual(sorted(names(out)), ["database.sql", "package.json"])
+
+    def test_attribute_options(self):
+        self.assertEqual(read_tar(run(["-t", "--mode=000", "*.sql"], self.wp)[1])[0].mode, 0)
+        dirs = [m for m in read_tar(run(["-t", "--dmode=000"], self.wp)[1]) if m.isdir()]
+        self.assertEqual([(m.name, m.mode) for m in dirs], [("uploads", 0)])
+        argv = ["-t", "--owner=owner", "--group=group", "--uid=1234", "--gid=5678", "*.sql"]
+        m = read_tar(run(argv, self.wp)[1])[0]
+        self.assertEqual((m.uname, m.gname, m.uid, m.gid), ("owner", "group", 1234, 5678))
+
+
 if __name__ == "__main__":
     unittest.main()
