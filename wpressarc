@@ -88,9 +88,21 @@ from __future__ import annotations
 import argparse
 import sys
 import os
+import struct
 import tarfile
 from fnmatch import fnmatch
 from typing import IO, Sequence
+
+
+# wpress entry header: NUL-padded fields, in this order. "path" is the
+# directory containing the file.
+HEADER_FIELDS = (("name", 255), ("size", 14), ("mtime", 12), ("path", 4096))
+HEADER = struct.Struct("".join(f"{size}s" for _, size in HEADER_FIELDS))
+EOF_BLOCK = bytes(HEADER.size)
+
+
+class FormatError(Exception):
+    """A wpress archive is malformed, or an entry cannot be stored in one."""
 
 
 class EntryHeader:
@@ -108,20 +120,17 @@ class EntryHeader:
         self.size = size
         self.mtime = mtime
 
-    def _write_field(self, file: IO[bytes], field_size: int, value: str | int):
-        """Write a field to the archive."""
-        value_bytes = str(value).encode("utf-8")
-        if len(value_bytes) > field_size:
-            raise ValueError("Field value too long")
-        file.write(value_bytes)
-        file.write(b"\0" * (field_size - len(value_bytes)))
-
     def write_header(self, file: IO[bytes]):
         """Write the header to the archive."""
-        self._write_field(file, 255, self.name)
-        self._write_field(file, 14, self.size)
-        self._write_field(file, 12, self.mtime)
-        self._write_field(file, 4096, self.path)
+        values = (self.name, self.size, self.mtime, self.path)
+        encoded = [str(value).encode("utf-8") for value in values]
+        for (field, size), data in zip(HEADER_FIELDS, encoded):
+            if len(data) > size:
+                raise FormatError(
+                    f"{field} field too long ({len(data)} bytes, max {size}): "
+                    f"{os.path.join(self.path, self.name)}"
+                )
+        file.write(HEADER.pack(*encoded))
 
     def to_tarinfo(self, args: argparse.Namespace) -> tarfile.TarInfo:
         """Convert the header to a TarInfo object."""
@@ -144,15 +153,19 @@ class EntryHeader:
 
     @staticmethod
     def read_header(file: IO[bytes]) -> EntryHeader | None:
-        """Read a header from the archive."""
-        name = file.read(255).decode("utf-8").rstrip("\0")
-        size = file.read(14).decode("ascii").rstrip("\0")
-        mtime = file.read(12).decode("ascii").rstrip("\0")
-        path = file.read(4096).decode("utf-8").rstrip("\0")
-        if name == "" and size == "" and mtime == "" and path == "":
+        """Read a header from the archive; None at the end-of-archive block."""
+        raw = file.read(HEADER.size)
+        if raw == EOF_BLOCK:
             return None
-        else:
+        if len(raw) < HEADER.size:
+            raise FormatError(
+                f"truncated archive: expected a {HEADER.size}-byte header, got {len(raw)} bytes"
+            )
+        try:
+            name, size, mtime, path = (f.rstrip(b"\0").decode("utf-8") for f in HEADER.unpack(raw))
             return EntryHeader(path, name, int(size), int(mtime))
+        except ValueError as e:  # includes UnicodeDecodeError
+            raise FormatError(f"invalid header: {e}") from e
 
     @staticmethod
     def from_tarinfo(tarinfo: tarfile.TarInfo) -> EntryHeader | None:
@@ -205,7 +218,7 @@ class Archive:
 
     def finalize(self):
         """Finalize the archive."""
-        self.file.write(b"\0" * (255 + 14 + 12 + 4096))
+        self.file.write(EOF_BLOCK)
         self.file.flush()
 
 
@@ -294,6 +307,16 @@ def main(
         print(__doc__.strip(), file=sys.stderr)
         return 1
 
+    try:
+        run_conversion(parser, args, stdin, stdout)
+    except (FormatError, tarfile.TarError, EOFError, OSError) as e:
+        print(f"wpressarc: error: {e}", file=sys.stderr)
+        return 1
+    stdout.flush()
+    return 0
+
+
+def run_conversion(parser, args, stdin, stdout):
     if args.from_tar:
         if [args.uid, args.gid, args.owner, args.group, args.mode].count(None) != 5:
             parser.error(
@@ -310,8 +333,6 @@ def main(
         args.mode = int(args.mode, 8) & 0o777  # No set[ug]id or sticky bits :-)
         args.dmode = int(args.dmode, 8) & 0o777
         to_tar(stdin, stdout, args)
-    stdout.flush()
-    return 0
 
 
 if __name__ == "__main__":
