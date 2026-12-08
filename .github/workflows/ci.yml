@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [ '*' ]
+    branches: [ '**' ]
+  pull_request:
 
 permissions:
   contents: read
@@ -25,7 +26,10 @@ jobs:
       with:
         primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'package.nix') }}
         restore-prefixes-first-match: nix-${{ runner.os }}-
-        purge: true
+        # Pull requests from forks get a read-only token, so only pushes
+        # save and purge caches; pull requests just restore them.
+        save: ${{ github.event_name == 'push' }}
+        purge: ${{ github.event_name == 'push' }}
         purge-prefixes: nix-${{ runner.os }}-
         purge-created: 0
         purge-primary-key: never
