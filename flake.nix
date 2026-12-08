@@ -26,7 +26,7 @@
         ...
       }: {
         packages = {
-          wpressarc = pkgs.callPackage ./package.nix {inherit pkgs;};
+          wpressarc = pkgs.callPackage ./package.nix {};
           default = config.packages.wpressarc;
         };
         apps = {
