@@ -31,6 +31,8 @@ it somewhere in your `PATH`:
 wpressarc --from-tar | --to-tar [OPTIONS] [FILE ...] < INPUT
 ```
 
+Run `wpressarc --help` for the full list of options.
+
 ## Running with Nix
 
 If you have [Nix](https://nixos.org/) with flakes enabled, you can run
@@ -43,29 +45,6 @@ Everything after `--` is passed to `wpressarc` as arguments.
 To install it into your user profile:
 
     nix profile install github:kugland/wpressarc
-
-## Options to select conversion direction
-
-One of the following options must be specified:
-
-| Option               | Description                        |
-|----------------------|------------------------------------|
-| `-f` \| `--from-tar` | Convert from tar to wpress archive |
-| `-t` \| `--to-tar`   | Convert from wpress to tar archive |
-
-
-## Options for `--to-tar`
-
-When converting from wpress to tar, the following options are also available:
-
-| Option                    | Description                                          |
-|---------------------------|------------------------------------------------------|
-| `-m` \| `--mode` `MODE`   | File mode for tar archive entries [default: `0644`]  |
-| `-d` \| `--dmode` `MODE`  | Directory mode for tar archive entries [default: `0755`] |
-| `-u` \| `--uid` `UID`     | User ID for tar archive entries [default: `0`]       |
-| `-g` \| `--gid` `GID`     | Group ID for tar archive entries [default: `0`]      |
-| `-U` \| `--owner` `OWNER` | User name for tar archive entries [default: `root`]  |
-| `-G` \| `--group` `GROUP` | Group name for tar archive entries [default: `root`] |
 
 ## Examples
 
@@ -91,16 +70,11 @@ To extract only files matching a pattern from an archive (wpress or tar):
 
 ## Notes
 
-Converting a wpress archive to a tar archive is lossy, because the
-wpress archive format does not store file permission, ownership,
-and other metadata, and it also does not store any metadata for the
-directories (in fact, it does not even store the directory entries).
-
-When the `FILE` arguments are specified, they are interpreted as
-patterns to match against the file names in the archive. If stdin
-is seekable, *i.e.* if it is redirected directly from a file, then
-the unmatched entries will be skipped entirely, which will be much
-faster than reading and discarding the entries.
+wpress archives store only file names, sizes, modification times and
+contents. Converting to tar gives every entry the permissions and
+ownership set by the options (`root:root`, `0644`/`0755` by default), and
+converting from tar skips symlinks, hard links and special files with a
+warning.
 
 ## License
 
